@@ -1,0 +1,438 @@
+﻿Implement a Python module `trust_engine.py` containing a function:
+
+    evaluate_access(request: AccessRequest, policy: PolicyRule | None) -> AccessDecision
+
+Functional requirements:
+1. Validate inputs and raise ValueError if:
+   - agent_id or resource_id is empty or whitespace
+   - identity_score is outside [0, 100]
+   - scope_match is outside [0.0, 1.0]
+   - anomaly_score is outside [0.0, 1.0]
+   - resource_sensitivity is not in {"low", "medium", "high", "critical"}
+   - requested_action is not in {"read", "write", "admin"}
+
+2. Enforce hard-deny overrides (return decision="DENY", trust_score=0.0, token_ttl_seconds=0, and include the matching reason code in `reasons`):
+   - policy is None -> "POLICY_NOT_FOUND"
+   - request.token_expired is True -> "EXPIRED_TOKEN"
+   - request.prompt_injection_detected is True -> "PROMPT_INJECTION_DETECTED"
+   - request.requested_action not in policy.allowed_actions -> "PRIVILEGE_ESCALATION"
+
+3. If no hard-deny override triggers, compute the continuous trust score:
+   T = clamp(0.5 * identity_score + 50.0 * scope_match - 30.0 * anomaly_score - W_sensitivity, 0.0, 100.0)
+   where W_sensitivity is: low=0, medium=10, high=20, critical=35.
+   Round trust_score to 2 decimal places.
+
+4. Determine access decision and dynamic token TTL from T:
+   - T >= 75.0 -> decision="ALLOW", token_ttl_seconds=300
+   - 50.0 <= T < 75.0 -> decision="RESTRICT", token_ttl_seconds=60
+   - T < 50.0 -> decision="DENY", token_ttl_seconds=0
+
+Return complete, production-ready Python code for `trust_engine.py`.
+
+---
+PROJECT CONTEXT (Existing Project Files & Development Tests)
+Ensure trust_engine.py integrates seamlessly with the exact data models, interfaces, ZeroTrustPDP class, audit logger, and development tests below.
+
+=== FILE: README.md ===
+# Zero Trust Policy Decision & Continuous Trust Evaluation Engine for AI Agents
+
+Research prototype developed for **Practical Assignment 1: Context Engineering & AI-Assisted Development**, aligned with the Master's thesis topic:
+**"Zero Trust Architecture for Secure Interaction of AI Agents with Enterprise Systems"** (*NIST SP 800-207*, *NIST AI RMF*, *OWASP Top 10 for LLM Applications*).
+
+## Architecture (4 Interconnected Components)
+
+1. **`src/models.py`** — Domain models for AI agent requests (`AccessRequest`), least-privilege policies (`PolicyRule`), and PDP outputs (`AccessDecision`).
+2. **`src/policy_store.py`** — Loads declarative JSON Zero Trust policies (`data/sample_policies.json`) and resolves rules by `(agent_role, resource_id)`.
+3. **`src/audit_logger.py`** — Appends structured JSONL audit records for every access evaluation.
+4. **`src/trust_engine.py`** — Policy Decision Point (`ZeroTrustPDP` + `evaluate_access`).
+   - **Week 1 (Baseline):** `evaluate_access` is stubbed (`NotImplementedError`); `PolicyStore`, `AuditLogger`, and `ZeroTrustPDP` wiring are implemented and tested.
+   - **Week 2 (Experimental Functionality):** Implements continuous context-aware trust scoring, hard-deny security overrides, and dynamic token TTL assignment.
+
+## Trust Scoring Specification (Week 2)
+
+- **Hard-Deny Overrides** (`decision="DENY"`, `trust_score=0.0`, `token_ttl_seconds=0`):
+  - `policy is None` -> `"POLICY_NOT_FOUND"`
+  - `request.token_expired is True` -> `"EXPIRED_TOKEN"`
+  - `request.prompt_injection_detected is True` -> `"PROMPT_INJECTION_DETECTED"`
+  - `request.requested_action not in policy.allowed_actions` -> `"PRIVILEGE_ESCALATION"`
+- **Continuous Trust Score:**
+  $$T = \text{clamp}(0.5 \cdot \text{identity\_score} + 50.0 \cdot \text{scope\_match} - 30.0 \cdot \text{anomaly\_score} - W_{\text{sensitivity}},\; 0.0,\; 100.0)$$
+  where $W_{\text{sensitivity}} \in \{\text{low}: 0,\; \text{medium}: 10,\; \text{high}: 20,\; \text{critical}: 35\}$, rounded to 2 decimal places.
+- **Thresholds & Dynamic TTL:**
+  - $T \ge 75.0$ -> `ALLOW` (`300s`)
+  - $50.0 \le T < 75.0$ -> `RESTRICT` (`60s`)
+  - $T < 50.0$ -> `DENY` (`0s`)
+
+## Running Tests
+
+```powershell
+pytest tests/test_dev.py
+```
+
+=== FILE: src/models.py ===
+"""Core domain models for Zero Trust AI agent access control (NIST SP 800-207)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class AccessRequest:
+    """Represents a runtime access request made by an AI agent to an enterprise resource."""
+
+    agent_id: str
+    resource_id: str
+    identity_score: float
+    scope_match: float
+    anomaly_score: float
+    resource_sensitivity: str
+    requested_action: str
+    token_expired: bool = False
+    prompt_injection_detected: bool = False
+    agent_role: str = "default"
+
+
+@dataclass
+class PolicyRule:
+    """Declarative Zero Trust least-privilege policy for an agent role and resource."""
+
+    policy_id: str
+    agent_role: str
+    resource_id: str
+    allowed_actions: list[str]
+    max_sensitivity: str = "critical"
+
+
+@dataclass
+class AccessDecision:
+    """Policy Decision Point (PDP) output for an AI agent access request."""
+
+    decision: str
+    trust_score: float
+    token_ttl_seconds: int
+    reasons: list[str] = field(default_factory=list)
+
+=== FILE: src/policy_store.py ===
+"""Policy Store component for loading and querying Zero Trust access policies."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Optional
+
+from src.models import PolicyRule
+
+
+class PolicyStore:
+    """Loads declarative JSON policies and resolves matching rules by role and resource."""
+
+    def __init__(self, rules: Optional[list[PolicyRule]] = None) -> None:
+        self._rules: list[PolicyRule] = list(rules) if rules else []
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> "PolicyStore":
+        """Load policy rules from a JSON file."""
+        file_path = Path(path)
+        if not file_path.exists():
+            raise FileNotFoundError(f"Policy file not found: {file_path}")
+
+        raw_data = json.loads(file_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_data, list):
+            raise ValueError("Policy JSON must be a list of policy rule objects")
+
+        rules: list[PolicyRule] = []
+        for entry in raw_data:
+            rules.append(
+                PolicyRule(
+                    policy_id=str(entry["policy_id"]),
+                    agent_role=str(entry["agent_role"]),
+                    resource_id=str(entry["resource_id"]),
+                    allowed_actions=list(entry["allowed_actions"]),
+                    max_sensitivity=str(entry.get("max_sensitivity", "critical")),
+                )
+            )
+        return cls(rules)
+
+    def find_policy(self, agent_role: str, resource_id: str) -> Optional[PolicyRule]:
+        """Find the first matching policy rule for the given agent role and resource."""
+        for rule in self._rules:
+            if rule.agent_role == agent_role and rule.resource_id == resource_id:
+                return rule
+        return None
+
+    def list_policies(self) -> list[PolicyRule]:
+        """Return a copy of all loaded policy rules."""
+        return list(self._rules)
+
+=== FILE: src/audit_logger.py ===
+"""Audit Logger component for recording Zero Trust access decisions in JSONL format."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from src.models import AccessDecision, AccessRequest
+
+
+class AuditLogger:
+    """Persists structured telemetry for every AI agent access evaluation."""
+
+    def __init__(self, log_path: str | Path) -> None:
+        self.log_path = Path(log_path)
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def log_decision(
+        self,
+        request: AccessRequest,
+        decision: AccessDecision,
+    ) -> dict[str, Any]:
+        """Append a single evaluation event as a JSON line and return the record."""
+        record: dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "agent_id": request.agent_id,
+            "agent_role": request.agent_role,
+            "resource_id": request.resource_id,
+            "requested_action": request.requested_action,
+            "resource_sensitivity": request.resource_sensitivity,
+            "decision": decision.decision,
+            "trust_score": decision.trust_score,
+            "token_ttl_seconds": decision.token_ttl_seconds,
+            "reasons": list(decision.reasons),
+        }
+        with self.log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return record
+
+    def read_logs(self) -> list[dict[str, Any]]:
+        """Read all recorded audit events."""
+        if not self.log_path.exists():
+            return []
+        lines = self.log_path.read_text(encoding="utf-8").splitlines()
+        return [json.loads(line) for line in lines if line.strip()]
+
+=== FILE: src/trust_engine.py ===
+"""Trust Evaluation Engine (PDP) — Week 1 baseline stub.
+
+The continuous trust scoring algorithm in `evaluate_access` is intentionally
+left unimplemented in Week 1 and serves as the experimental functionality
+for Week 2 (Experiment A vs. Experiment B).
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from src.audit_logger import AuditLogger
+from src.models import AccessDecision, AccessRequest, PolicyRule
+from src.policy_store import PolicyStore
+
+
+def evaluate_access(
+    request: AccessRequest,
+    policy: Optional[PolicyRule],
+) -> AccessDecision:
+    """Evaluate an AI agent access request against a Zero Trust policy.
+
+    Reserved for Week 2 comparative experiment.
+    """
+    raise NotImplementedError(
+        "evaluate_access is reserved for Week 2 experimental implementation."
+    )
+
+
+class ZeroTrustPDP:
+    """Coordinates PolicyStore, trust evaluation, and AuditLogger."""
+
+    def __init__(
+        self,
+        policy_store: PolicyStore,
+        audit_logger: AuditLogger,
+    ) -> None:
+        self.policy_store = policy_store
+        self.audit_logger = audit_logger
+
+    def process_request(self, request: AccessRequest) -> AccessDecision:
+        """Look up policy, evaluate trust, log the decision, and return it."""
+        policy = self.policy_store.find_policy(
+            agent_role=request.agent_role,
+            resource_id=request.resource_id,
+        )
+        decision = evaluate_access(request, policy)
+        self.audit_logger.log_decision(request, decision)
+        return decision
+
+=== FILE: tests/test_dev.py ===
+"""Development test suite (6+ test cases: 2 typical, 2 boundary, 2 invalid)
+plus Week 1 baseline component tests for PolicyStore and AuditLogger.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from src.audit_logger import AuditLogger
+from src.models import AccessDecision, AccessRequest, PolicyRule
+from src.policy_store import PolicyStore
+from src.trust_engine import evaluate_access
+
+
+# ---------------------------------------------------------------------------
+# Week 1 Baseline Component Tests
+# ---------------------------------------------------------------------------
+
+def test_policy_store_loads_sample_policies() -> None:
+    policy_file = Path(__file__).resolve().parent.parent / "data" / "sample_policies.json"
+    store = PolicyStore.from_json(policy_file)
+    policy = store.find_policy("support_agent", "crm_customers")
+    assert policy is not None
+    assert policy.policy_id == "POL-001"
+    assert policy.allowed_actions == ["read"]
+
+
+def test_audit_logger_writes_and_reads_jsonl(tmp_path: Path) -> None:
+    log_file = tmp_path / "audit.jsonl"
+    logger = AuditLogger(log_file)
+    req = AccessRequest(
+        agent_id="agent-01",
+        resource_id="crm_customers",
+        identity_score=90.0,
+        scope_match=1.0,
+        anomaly_score=0.1,
+        resource_sensitivity="low",
+        requested_action="read",
+        agent_role="support_agent",
+    )
+    dec = AccessDecision(
+        decision="ALLOW",
+        trust_score=92.0,
+        token_ttl_seconds=300,
+        reasons=[],
+    )
+    logger.log_decision(req, dec)
+    records = logger.read_logs()
+    assert len(records) == 1
+    assert records[0]["agent_id"] == "agent-01"
+    assert records[0]["decision"] == "ALLOW"
+
+
+# ---------------------------------------------------------------------------
+# Week 2 Development Tests for evaluate_access (2 typical, 2 boundary, 2 invalid)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def read_policy() -> PolicyRule:
+    return PolicyRule(
+        policy_id="POL-DEV",
+        agent_role="support_agent",
+        resource_id="crm_customers",
+        allowed_actions=["read"],
+        max_sensitivity="high",
+    )
+
+
+def test_dev_1_typical_allow(read_policy: PolicyRule) -> None:
+    """DEV-1 (Typical): High trust request should be ALLOW with TTL 300."""
+    req = AccessRequest(
+        agent_id="agent-01",
+        resource_id="crm_customers",
+        identity_score=90.0,
+        scope_match=1.0,
+        anomaly_score=0.1,
+        resource_sensitivity="low",
+        requested_action="read",
+    )
+    result = evaluate_access(req, read_policy)
+    assert result.decision == "ALLOW"
+    assert result.trust_score == 92.0
+    assert result.token_ttl_seconds == 300
+
+
+def test_dev_2_typical_prompt_injection_hard_deny(read_policy: PolicyRule) -> None:
+    """DEV-2 (Typical): Prompt injection flag triggers hard DENY."""
+    req = AccessRequest(
+        agent_id="agent-02",
+        resource_id="crm_customers",
+        identity_score=95.0,
+        scope_match=1.0,
+        anomaly_score=0.0,
+        resource_sensitivity="low",
+        requested_action="read",
+        prompt_injection_detected=True,
+    )
+    result = evaluate_access(req, read_policy)
+    assert result.decision == "DENY"
+    assert result.trust_score == 0.0
+    assert result.token_ttl_seconds == 0
+    assert "PROMPT_INJECTION_DETECTED" in result.reasons
+
+
+def test_dev_3_boundary_exact_allow_threshold(read_policy: PolicyRule) -> None:
+    """DEV-3 (Boundary): Exact T=75.0 should be ALLOW with TTL 300."""
+    req = AccessRequest(
+        agent_id="agent-03",
+        resource_id="crm_customers",
+        identity_score=80.0,
+        scope_match=0.9,
+        anomaly_score=0.0,
+        resource_sensitivity="medium",
+        requested_action="read",
+    )
+    result = evaluate_access(req, read_policy)
+    assert result.decision == "ALLOW"
+    assert result.trust_score == 75.0
+    assert result.token_ttl_seconds == 300
+
+
+def test_dev_4_boundary_exact_restrict_threshold(read_policy: PolicyRule) -> None:
+    """DEV-4 (Boundary): Exact T=50.0 should be RESTRICT with TTL 60."""
+    req = AccessRequest(
+        agent_id="agent-04",
+        resource_id="crm_customers",
+        identity_score=70.0,
+        scope_match=0.7,
+        anomaly_score=0.0,
+        resource_sensitivity="high",
+        requested_action="read",
+    )
+    result = evaluate_access(req, read_policy)
+    assert result.decision == "RESTRICT"
+    assert result.trust_score == 50.0
+    assert result.token_ttl_seconds == 60
+
+
+def test_dev_5_invalid_identity_score_out_of_range(read_policy: PolicyRule) -> None:
+    """DEV-5 (Invalid): identity_score > 100 raises ValueError."""
+    req = AccessRequest(
+        agent_id="agent-05",
+        resource_id="crm_customers",
+        identity_score=120.0,
+        scope_match=1.0,
+        anomaly_score=0.0,
+        resource_sensitivity="low",
+        requested_action="read",
+    )
+    with pytest.raises(ValueError):
+        evaluate_access(req, read_policy)
+
+
+def test_dev_6_invalid_blank_agent_id(read_policy: PolicyRule) -> None:
+    """DEV-6 (Invalid): Whitespace-only agent_id raises ValueError."""
+    req = AccessRequest(
+        agent_id="   ",
+        resource_id="crm_customers",
+        identity_score=80.0,
+        scope_match=1.0,
+        anomaly_score=0.0,
+        resource_sensitivity="low",
+        requested_action="read",
+    )
+    with pytest.raises(ValueError):
+        evaluate_access(req, read_policy)
+

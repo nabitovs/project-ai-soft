@@ -1,0 +1,23 @@
+[
+  {
+    "policy_id": "POL-001",
+    "agent_role": "support_agent",
+    "resource_id": "crm_customers",
+    "allowed_actions": ["read"],
+    "max_sensitivity": "medium"
+  },
+  {
+    "policy_id": "POL-002",
+    "agent_role": "devops_agent",
+    "resource_id": "ci_pipeline",
+    "allowed_actions": ["read", "write"],
+    "max_sensitivity": "high"
+  },
+  {
+    "policy_id": "POL-003",
+    "agent_role": "finance_agent",
+    "resource_id": "erp_ledger",
+    "allowed_actions": ["read"],
+    "max_sensitivity": "critical"
+  }
+]
