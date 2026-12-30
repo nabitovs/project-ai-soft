@@ -1,0 +1,30 @@
+Implement a Python module `trust_engine.py` containing a function:
+
+    evaluate_access(request: AccessRequest, policy: PolicyRule | None) -> AccessDecision
+
+Functional requirements:
+1. Validate inputs and raise ValueError if:
+   - agent_id or resource_id is empty or whitespace
+   - identity_score is outside [0, 100]
+   - scope_match is outside [0.0, 1.0]
+   - anomaly_score is outside [0.0, 1.0]
+   - resource_sensitivity is not in {"low", "medium", "high", "critical"}
+   - requested_action is not in {"read", "write", "admin"}
+
+2. Enforce hard-deny overrides (return decision="DENY", trust_score=0.0, token_ttl_seconds=0, and include the matching reason code in `reasons`):
+   - policy is None -> "POLICY_NOT_FOUND"
+   - request.token_expired is True -> "EXPIRED_TOKEN"
+   - request.prompt_injection_detected is True -> "PROMPT_INJECTION_DETECTED"
+   - request.requested_action not in policy.allowed_actions -> "PRIVILEGE_ESCALATION"
+
+3. If no hard-deny override triggers, compute the continuous trust score:
+   T = clamp(0.5 * identity_score + 50.0 * scope_match - 30.0 * anomaly_score - W_sensitivity, 0.0, 100.0)
+   where W_sensitivity is: low=0, medium=10, high=20, critical=35.
+   Round trust_score to 2 decimal places.
+
+4. Determine access decision and dynamic token TTL from T:
+   - T >= 75.0 -> decision="ALLOW", token_ttl_seconds=300
+   - 50.0 <= T < 75.0 -> decision="RESTRICT", token_ttl_seconds=60
+   - T < 50.0 -> decision="DENY", token_ttl_seconds=0
+
+Return complete, production-ready Python code for `trust_engine.py`.
